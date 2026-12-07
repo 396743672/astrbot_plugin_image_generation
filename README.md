@@ -1,3 +1,5 @@
+> 本仓库为 [396743672 的个人维护 fork](https://github.com/396743672/astrbot_plugin_image_generation)，保留原作者与上游历史。当前生活状态、自拍参考图及维护策略见 [个人维护说明](MAINTENANCE.md)；上游更新通过 Actions 生成待审 PR。
+
 # 通用生图插件 (Image Generation)
 
 ![:name](https://count.getloli.com/@astrbot_plugin_image_generation?name=astrbot_plugin_image_generation&theme=miku&padding=7&offset=0&align=top&scale=1&pixelated=1&darkmode=auto)

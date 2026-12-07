@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "repository": "Railgun19457/astrbot_plugin_image_generation",
+  "branch": "master",
+  "maintained_branch": "master",
+  "initial_base_commit": "f22efe3c4d74ec21a8e18d07518a3693f44d1544",
+  "regression_directory": ".maintenance/regression",
+  "paired_plugin": "astrbot_plugin_dayflow_life_scheduler",
+  "pairing_contract": "get_current_life_context(session_id, persona_name) returns dict with selfie_context or None"
+}
