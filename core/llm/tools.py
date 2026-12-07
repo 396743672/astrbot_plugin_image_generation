@@ -1,9 +1,12 @@
+# Maintained changes (2026-12-07): DayFlow current selfies, identity references and framing.
+# This modified version continues under AGPLv3; see LICENSE and MAINTENANCE.md.
 """LLM callable image generation tools."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
@@ -40,6 +43,7 @@ from ..generation.options import is_explicit_size, split_gif_prompt_option
 from ..generation.reference_collector import (
     ContextReferenceImageNotFoundError,
     collect_tool_reference_images,
+    deduplicate_reference_images,
     extract_latest_user_context_images,
     normalize_string_items,
 )
@@ -52,6 +56,7 @@ from ..shared.logging import (
 from ..shared.types import ImageCapability, ImageData
 from ..tasks.ids import new_task_id
 from ..tasks.models import GenerationTaskCreationError
+from .dayflow_context import frame_current_selfie_prompt, resolve_current_selfie_prompt
 from .preset_text import (
     ASPECT_RATIO_OPTIONS,
     RESOLUTION_OPTIONS,
@@ -78,6 +83,62 @@ def extract_event(context: ContextWrapper[AstrAgentContext] | dict[str, Any]) ->
     return None
 
 
+def _normalize_selfie_args(
+    event: Any, kwargs: dict[str, Any], config_manager: Any
+) -> tuple[dict[str, Any], bool, str | None]:
+    """Fill only feibao's unambiguous own-selfie defaults; never open legacy paths."""
+    args = dict(kwargs)
+    legacy_refs = bool(args.get("refs"))
+    try:
+        persona_id = event.get_extra("_trace_persona_id")
+        text = str(event.get_message_str() or "").strip().strip("，,。.!！?？~～ ")
+        components = event.get_messages() if hasattr(event, "get_messages") else []
+    except Exception:
+        persona_id, text, components = None, "", []
+    own_selfie = re.fullmatch(
+        r"(?:(?:给我|帮我)?(?:来|发|拍|整|晒|要|求)(?:一张|一个|张|个)?"
+        r"(?:你(?:自己)?的?|鱼宝的?)?(?:(?:今天|今日|现在|当前|最新)的?)?"
+        r"自拍(?:照|照片)?(?:一张|一下|看看|吧|呀|呗|可以吗|好吗|谢谢)?"
+        r"|(?:(?:你|鱼宝)的?)?(?:(?:今天|今日|现在)的?)?"
+        r"自拍(?:照|照片)?(?:来一张|发一张|看看|吧)?)", text,
+    ) is not None
+    raw_context = args.get("use_context_images", False)
+    use_context = (
+        raw_context.strip().lower() in {"1", "true", "yes", "on"}
+        if isinstance(raw_context, str) else bool(raw_context)
+    )
+    explicit_reference = bool(args.get("reference_images") or args.get("avatar_references"))
+    attached_reference = any(type(item).__name__ in {"Image", "Video", "Reply"} for item in (components or []))
+    chosen_personas = normalize_name_items(args.get("persona"))
+    chosen_presets = normalize_name_items(args.get("preset"))
+    other_selection = any(name != "俞渝" for name in chosen_personas) or any(
+        name != "生活日常" for name in chosen_presets
+    )
+    body = str(args.get("prompt") or "")
+    other_body_template = any(
+        name in body for name in config_manager.personas if name != "俞渝"
+    ) or any(name in body for name in config_manager.presets if name != "生活日常")
+    scoped = persona_id == "feibao" and own_selfie and not (
+        use_context or explicit_reference or attached_reference or other_selection or other_body_template
+    )
+    if not scoped:
+        if legacy_refs:
+            return args, False, "refs 不是有效参数；请使用 reference_images 网络图片列表，或选择已绑定参考图的人设/预设"
+        return args, False, None
+    persona = config_manager.personas.get("俞渝")
+    preset = config_manager.presets.get("生活日常")
+    if persona is None or preset is None or not str(getattr(persona, "image", "") or "").strip():
+        return args, False, "本人自拍的固定人设、预设或人设参考图未配置，已取消任务"
+    if not chosen_personas:
+        args["persona"] = "俞渝"
+    if not chosen_presets:
+        args["preset"] = "生活日常"
+    args.pop("refs", None)
+    args["use_context_images"] = False
+    logger.info(f"{LOG} 本人自拍已绑定固定人设与预设，忽略旧 refs={legacy_refs}")
+    return args, True, None
+
+
 async def _start_generation_task(
     plugin: Any,
     event: Any,
@@ -97,6 +158,7 @@ async def _start_generation_task(
     presets: list[str] | None = None,
     personas: list[str] | None = None,
     image_count: int = 1,
+    require_reference_images: bool = False,
 ) -> ToolExecResult:
     """Validate request, collect references, and schedule image generation."""
     generator, model_key = plugin.get_generator_for_session(event.unified_msg_origin)
@@ -104,6 +166,8 @@ async def _start_generation_task(
         return "❌ 生图生成器未初始化"
 
     capabilities = generator.adapter.get_capabilities()
+    if require_reference_images and not (capabilities & ImageCapability.IMAGE_TO_IMAGE):
+        return "❌ 当前模型不支持图生图，已取消固定人物自拍任务"
     if use_context_images and not (capabilities & ImageCapability.IMAGE_TO_IMAGE):
         return "❌ 当前模型不支持图生图，无法按要求修改图片"
 
@@ -142,6 +206,28 @@ async def _start_generation_task(
     task_id = new_task_id()
     try:
         try:
+            required_images = []
+            remaining_templates = template_images
+            if require_reference_images:
+                required_templates = [
+                    item for item in (template_images or [])
+                    if item[0] == "人设「俞渝」"
+                ]
+                if not required_templates:
+                    return "❌ 本人自拍缺少固定人设参考，已取消任务"
+                required_images = await collect_tool_reference_images(
+                    plugin.image_processor,
+                    event,
+                    capabilities=capabilities,
+                    template_images=required_templates,
+                    task_id=task_id,
+                )
+                if not required_images:
+                    return "❌ 固定人设参考图未能读取，已取消自拍任务"
+                remaining_templates = [
+                    item for item in (template_images or [])
+                    if item not in required_templates
+                ]
             images_data = await collect_tool_reference_images(
                 plugin.image_processor,
                 event,
@@ -151,9 +237,15 @@ async def _start_generation_task(
                 cached_context_images=cached_context_images,
                 use_context_images=use_context_images,
                 avatar_references=avatar_references,
-                template_images=template_images,
+                template_images=remaining_templates,
                 task_id=task_id,
             )
+            if required_images:
+                images_data = deduplicate_reference_images(
+                    [*required_images, *images_data],
+                    task_id=task_id,
+                    log_context="LLMTool",
+                )
         except ContextReferenceImageNotFoundError:
             raise
         except Exception as exc:
@@ -166,6 +258,11 @@ async def _start_generation_task(
             images_data = []
 
         reference_image_count = len(images_data)
+        if require_reference_images and not reference_image_count:
+            return "❌ 固定人物参考图未能读取，已取消自拍任务；请检查人设绑定图片"
+
+        if require_reference_images and "<DayFlow-Current-Selfie>" in prompt:
+            prompt = frame_current_selfie_prompt(prompt, reference_image_count)
 
         plugin.create_generation_task(
             task_id=task_id,
@@ -263,7 +360,7 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
                 },
                 "reference_images": {
                     "type": "array",
-                    "description": "可选。参考图列表，支持 http(s) 网络图片 URL。",
+                    "description": "可选。参考图列表，仅使用 reference_images 参数名，支持 http(s) 网络图片 URL。固定人物优先选择已绑定图片的 persona；不要使用 refs 或临时本地路径。",
                     "items": {"type": "string"},
                 },
                 "use_context_images": {
@@ -285,8 +382,24 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
         if not plugin:
             return "❌ 插件未正确初始化 (Plugin instance missing)"
 
+        event = extract_event(context)
+        if not event:
+            logger.warning(f"{LOG} 工具调用上下文缺少事件。上下文类型: {type(context)}")
+            return "❌ 无法获取当前消息上下文"
+        kwargs, require_reference_images, selfie_error = _normalize_selfie_args(
+            event, kwargs, plugin.config_manager
+        )
+        if selfie_error:
+            return f"❌ {selfie_error}"
+
         prompt, gif_requested = split_gif_prompt_option(kwargs.get("prompt", ""))
         prompt = prompt.strip()
+        if require_reference_images:
+            current_prompt, current_error = await resolve_current_selfie_prompt(plugin, event)
+            if current_error:
+                return f"❌ {current_error}"
+            prompt = current_prompt
+            logger.info(f"{LOG} 本人当前自拍已直接采用 DayFlow 当前活动与生效穿搭")
         raw_aspect_ratio = kwargs.get("aspect_ratio")
         raw_resolution = kwargs.get("resolution")
         aspect_ratio = raw_aspect_ratio or plugin.config_manager.default_aspect_ratio
@@ -360,11 +473,6 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
             matched_personas,
         )
 
-        event = extract_event(context)
-        if not event:
-            logger.warning(f"{LOG} 工具调用上下文缺少事件。上下文类型: {type(context)}")
-            return "❌ 无法获取当前消息上下文"
-
         raw_use_context_images = kwargs.get("use_context_images")
         if isinstance(raw_use_context_images, str):
             use_context_images = raw_use_context_images.strip().lower() in {
@@ -418,6 +526,7 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
             use_context_images=use_context_images,
             avatar_references=kwargs.get("avatar_references"),
             template_images=template_images,
+            require_reference_images=require_reference_images,
             preset_or_persona=preset_or_persona,
             preset_label=preset_label,
             presets=matched_presets,
