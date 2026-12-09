@@ -11,12 +11,13 @@ from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
+from pydantic import Field
+from pydantic.dataclasses import dataclass as pydantic_dataclass
+
 from astrbot.api import logger
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.agent.tool import FunctionTool, ToolExecResult
 from astrbot.core.astr_agent_context import AstrAgentContext
-from pydantic import Field
-from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 try:
     from astrbot.core.astr_agent_runtime.tools.message_tools import (
@@ -95,20 +96,30 @@ def _normalize_selfie_args(
         components = event.get_messages() if hasattr(event, "get_messages") else []
     except Exception:
         persona_id, text, components = None, "", []
-    own_selfie = re.fullmatch(
-        r"(?:(?:给我|帮我)?(?:来|发|拍|整|晒|要|求)(?:一张|一个|张|个)?"
-        r"(?:你(?:自己)?的?|鱼宝的?)?(?:(?:今天|今日|现在|当前|最新)的?)?"
-        r"自拍(?:照|照片)?(?:一张|一下|看看|吧|呀|呗|可以吗|好吗|谢谢)?"
-        r"|(?:(?:你|鱼宝)的?)?(?:(?:今天|今日|现在)的?)?"
-        r"自拍(?:照|照片)?(?:来一张|发一张|看看|吧)?)", text,
-    ) is not None
+    own_selfie = (
+        re.fullmatch(
+            r"(?:(?:给我|帮我)?(?:来|发|拍|整|晒|要|求)(?:一张|一个|张|个)?"
+            r"(?:你(?:自己)?的?|鱼宝的?)?(?:(?:今天|今日|现在|当前|最新)的?)?"
+            r"自拍(?:照|照片)?(?:一张|一下|看看|吧|呀|呗|可以吗|好吗|谢谢)?"
+            r"|(?:(?:你|鱼宝)的?)?(?:(?:今天|今日|现在)的?)?"
+            r"自拍(?:照|照片)?(?:来一张|发一张|看看|吧)?)",
+            text,
+        )
+        is not None
+    )
     raw_context = args.get("use_context_images", False)
     use_context = (
         raw_context.strip().lower() in {"1", "true", "yes", "on"}
-        if isinstance(raw_context, str) else bool(raw_context)
+        if isinstance(raw_context, str)
+        else bool(raw_context)
     )
-    explicit_reference = bool(args.get("reference_images") or args.get("avatar_references"))
-    attached_reference = any(type(item).__name__ in {"Image", "Video", "Reply"} for item in (components or []))
+    explicit_reference = bool(
+        args.get("reference_images") or args.get("avatar_references")
+    )
+    attached_reference = any(
+        type(item).__name__ in {"Image", "Video", "Reply"}
+        for item in (components or [])
+    )
     chosen_personas = normalize_name_items(args.get("persona"))
     chosen_presets = normalize_name_items(args.get("preset"))
     other_selection = any(name != "俞渝" for name in chosen_personas) or any(
@@ -118,16 +129,32 @@ def _normalize_selfie_args(
     other_body_template = any(
         name in body for name in config_manager.personas if name != "俞渝"
     ) or any(name in body for name in config_manager.presets if name != "生活日常")
-    scoped = persona_id == "feibao" and own_selfie and not (
-        use_context or explicit_reference or attached_reference or other_selection or other_body_template
+    scoped = (
+        persona_id == "feibao"
+        and own_selfie
+        and not (
+            use_context
+            or explicit_reference
+            or attached_reference
+            or other_selection
+            or other_body_template
+        )
     )
     if not scoped:
         if legacy_refs:
-            return args, False, "refs 不是有效参数；请使用 reference_images 网络图片列表，或选择已绑定参考图的人设/预设"
+            return (
+                args,
+                False,
+                "refs 不是有效参数；请使用 reference_images 网络图片列表，或选择已绑定参考图的人设/预设",
+            )
         return args, False, None
     persona = config_manager.personas.get("俞渝")
     preset = config_manager.presets.get("生活日常")
-    if persona is None or preset is None or not str(getattr(persona, "image", "") or "").strip():
+    if (
+        persona is None
+        or preset is None
+        or not str(getattr(persona, "image", "") or "").strip()
+    ):
         return args, False, "本人自拍的固定人设、预设或人设参考图未配置，已取消任务"
     if not chosen_personas:
         args["persona"] = "俞渝"
@@ -210,7 +237,8 @@ async def _start_generation_task(
             remaining_templates = template_images
             if require_reference_images:
                 required_templates = [
-                    item for item in (template_images or [])
+                    item
+                    for item in (template_images or [])
                     if item[0] == "人设「俞渝」"
                 ]
                 if not required_templates:
@@ -225,7 +253,8 @@ async def _start_generation_task(
                 if not required_images:
                     return "❌ 固定人设参考图未能读取，已取消自拍任务"
                 remaining_templates = [
-                    item for item in (template_images or [])
+                    item
+                    for item in (template_images or [])
                     if item not in required_templates
                 ]
             images_data = await collect_tool_reference_images(
@@ -255,7 +284,8 @@ async def _start_generation_task(
             )
             if use_context_images:
                 raise ContextReferenceImageNotFoundError from exc
-            images_data = []
+            # Keep verified identity images when an optional reference fails.
+            images_data = required_images
 
         reference_image_count = len(images_data)
         if require_reference_images and not reference_image_count:
@@ -325,7 +355,7 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "生图时使用的额外提示词。仅在用户明确要求 GIF 动图时，在提示词末尾加空格和 gif。设置 preset 或 persona 时可留空。",
+                    "description": "生图时使用的额外提示词。本人当前自拍应写清当前聊天中的拍摄地点、动作、表情与构图，无需重复人设或编造穿搭；当前已生效穿搭和发型由 DayFlow 补充。仅在用户明确要求 GIF 动图时，在提示词末尾加空格和 gif。设置 preset 或 persona 时可留空。",
                 },
                 "preset": {
                     "type": "string",
@@ -395,11 +425,15 @@ class ImageGenerationTool(FunctionTool[AstrAgentContext]):
         prompt, gif_requested = split_gif_prompt_option(kwargs.get("prompt", ""))
         prompt = prompt.strip()
         if require_reference_images:
-            current_prompt, current_error = await resolve_current_selfie_prompt(plugin, event)
+            current_prompt, current_error = await resolve_current_selfie_prompt(
+                plugin, event, prompt
+            )
             if current_error:
                 return f"❌ {current_error}"
             prompt = current_prompt
-            logger.info(f"{LOG} 本人当前自拍已直接采用 DayFlow 当前活动与生效穿搭")
+            logger.info(
+                f"{LOG} Current selfie keeps the chat scene and effective DayFlow outfit"
+            )
         raw_aspect_ratio = kwargs.get("aspect_ratio")
         raw_resolution = kwargs.get("resolution")
         aspect_ratio = raw_aspect_ratio or plugin.config_manager.default_aspect_ratio

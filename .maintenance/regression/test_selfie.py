@@ -106,7 +106,13 @@ class MaintainedSelfieTests(unittest.IsolatedAsyncioTestCase):
             presets={"生活日常": S(prompt="自然手机自拍", image="daily.fixture", aspect_ratio="", resolution="")},
             default_aspect_ratio="不指定", default_resolution="不指定", default_image_count=1,
             match_templates_in_prompt_body=False)
-        self.state = {"selfie_context": "实际当前时间：2030-01-01T14:40:00+08:00；此刻：休息；已生效：蓝卫衣高马尾"}
+        self.state = {
+            "selfie_context": "实际当前时间：2030-01-01T14:40:00+08:00；此刻：休息；已生效：蓝卫衣高马尾",
+            "current_time": "2030-01-01T14:40:00+08:00",
+            "outfit": "蓝卫衣高马尾",
+            "activity": {"title": "午后活动", "detail": "先吃午饭，再到邮局咖啡馆写信"},
+            "sub_activity": {"title": "休息", "detail": "坐在公园长椅上"},
+        }
         self.read_sessions = []
         async def getter(**kwargs):
             self.read_sessions.append(kwargs)
@@ -169,17 +175,33 @@ class MaintainedSelfieTests(unittest.IsolatedAsyncioTestCase):
         self.cfg.personas["俞渝"].image = ""
         self.assertTrue(self.normalize()[2])
 
-    async def test_real_tool_uses_current_state_and_keeps_templates(self):
-        result = await self.call(prompt="食堂午饭", aspect_ratio="3:4")
+    async def test_real_tool_keeps_chat_scene_and_effective_outfit(self):
+        scene = "学校门口等公交，站在公交站牌下举手机自拍，阴天街道背景"
+        result = await self.call(prompt=scene, aspect_ratio="3:4")
         self.assertEqual(result, "captured")
         request = self.captured[-1]
-        self.assertNotIn("食堂午饭", request["prompt"])
+        self.assertIn(scene, request["prompt"])
+        self.assertNotIn("邮局咖啡馆", request["prompt"])
+        self.assertNotIn("公园长椅", request["prompt"])
         self.assertIn("14:40", request["prompt"])
         self.assertIn("蓝卫衣高马尾", request["prompt"])
         self.assertIn("可选美瞳规则", request["prompt"])
         self.assertEqual(len(request["template_images"]), 2)
         self.assertTrue(request["require_reference_images"])
         self.assertEqual(self.read_sessions, [{"session_id": Event.unified_msg_origin}])
+
+    async def test_empty_scene_uses_the_current_sub_activity(self):
+        self.assertEqual(await self.call(), "captured")
+        prompt = self.captured[-1]["prompt"]
+        self.assertIn("公园长椅", prompt)
+        self.assertNotIn("邮局咖啡馆", prompt)
+        self.assertIn("蓝卫衣高马尾", prompt)
+
+    async def test_empty_scene_without_current_activity_cancels(self):
+        self.state.pop("activity")
+        self.state.pop("sub_activity")
+        self.assertIn("取消", await self.call())
+        self.assertFalse(self.captured)
 
     async def test_missing_or_ambiguous_dayflow_cancels_before_task_creation(self):
         for stars in [[], [self.star, self.star], [S(root_dir_name=self.star.root_dir_name, activated=False)]]:
@@ -257,6 +279,30 @@ class MaintainedSelfieTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.start_real(plugin, Event(), **args), "submitted")
         self.assertEqual([image.data for image in self.submitted[0]["images_data"]], [b"identity"])
         self.assertNotIn("其余实际附带", self.submitted[0]["prompt"])
+
+    async def test_optional_preset_error_keeps_verified_identity(self):
+        plugin, args = await self.task_fixture()
+        collect = self.ns["collect_tool_reference_images"]
+
+        async def optional_failure(processor, event, **kwargs):
+            if any("预设" in label for label, _ in kwargs.get("template_images") or []):
+                raise RuntimeError("optional fixture failure")
+            return await collect(processor, event, **kwargs)
+
+        self.ns["collect_tool_reference_images"] = optional_failure
+        self.assertEqual(await self.start_real(plugin, Event(), **args), "submitted")
+        self.assertEqual([image.data for image in self.submitted[0]["images_data"]], [b"identity"])
+        self.assertNotIn("其余实际附带", self.submitted[0]["prompt"])
+
+    async def test_identity_collection_error_still_cancels(self):
+        plugin, args = await self.task_fixture()
+
+        async def identity_failure(*args, **kwargs):
+            raise RuntimeError("identity fixture failure")
+
+        self.ns["collect_tool_reference_images"] = identity_failure
+        self.assertIn("取消", await self.start_real(plugin, Event(), **args))
+        self.assertFalse(self.submitted)
 
     async def test_duplicate_references_do_not_claim_a_second_image(self):
         plugin, args = await self.task_fixture(duplicate=True)
