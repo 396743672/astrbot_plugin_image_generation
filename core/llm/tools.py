@@ -284,7 +284,8 @@ async def _start_generation_task(
             )
             if use_context_images:
                 raise ContextReferenceImageNotFoundError from exc
-            images_data = []
+            # Keep verified identity images when an optional reference fails.
+            images_data = required_images
 
         reference_image_count = len(images_data)
         if require_reference_images and not reference_image_count:

@@ -280,6 +280,30 @@ class MaintainedSelfieTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([image.data for image in self.submitted[0]["images_data"]], [b"identity"])
         self.assertNotIn("其余实际附带", self.submitted[0]["prompt"])
 
+    async def test_optional_preset_error_keeps_verified_identity(self):
+        plugin, args = await self.task_fixture()
+        collect = self.ns["collect_tool_reference_images"]
+
+        async def optional_failure(processor, event, **kwargs):
+            if any("预设" in label for label, _ in kwargs.get("template_images") or []):
+                raise RuntimeError("optional fixture failure")
+            return await collect(processor, event, **kwargs)
+
+        self.ns["collect_tool_reference_images"] = optional_failure
+        self.assertEqual(await self.start_real(plugin, Event(), **args), "submitted")
+        self.assertEqual([image.data for image in self.submitted[0]["images_data"]], [b"identity"])
+        self.assertNotIn("其余实际附带", self.submitted[0]["prompt"])
+
+    async def test_identity_collection_error_still_cancels(self):
+        plugin, args = await self.task_fixture()
+
+        async def identity_failure(*args, **kwargs):
+            raise RuntimeError("identity fixture failure")
+
+        self.ns["collect_tool_reference_images"] = identity_failure
+        self.assertIn("取消", await self.start_real(plugin, Event(), **args))
+        self.assertFalse(self.submitted)
+
     async def test_duplicate_references_do_not_claim_a_second_image(self):
         plugin, args = await self.task_fixture(duplicate=True)
         self.assertEqual(await self.start_real(plugin, Event(), **args), "submitted")
